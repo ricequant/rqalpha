@@ -35,7 +35,7 @@ cli_prefix = "mod__sys_progress__"
 cli.commands['run'].params.append(
     click.Option(
         ("--progress", cli_prefix + "show"),
-        is_flag=True,
+        is_flag=True, default=None,
         help="[sys_progress]show progress bar"
     )
 )

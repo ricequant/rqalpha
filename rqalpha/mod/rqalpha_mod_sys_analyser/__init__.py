@@ -73,7 +73,7 @@ inject_run_param(click.Option(
 ))
 inject_run_param(click.Option(
     ('-p', '--plot', 'mod__sys_analyser__plot'),
-    is_flag=True, default=False,
+    is_flag=True, default=None,
     help=_("[sys_analyser] plot result")
 ))
 inject_run_param(click.Option(

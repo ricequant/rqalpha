@@ -37,7 +37,7 @@ from .entry import cli
 @click.option('--position', 'base__init_positions', type=click.STRING, help="set init position")
 @click.option('-fq', '--frequency', 'base__frequency', type=click.Choice(['1d', '1m', 'tick']))
 @click.option('-rt', '--run-type', 'base__run_type', type=click.Choice(['b', 'p', 'r']), default="b")
-@click.option('-rp', '--round-price', 'base__round_price', is_flag=True)
+@click.option('-rp', '--round-price', 'base__round_price', is_flag=True, default=None)
 @click.option('--source-code', 'base__source_code')
 @click.option('--rqdatac', '--rqdatac-uri', 'base__rqdatac_uri', default=None,
               help='rqdatac uri, eg user:password or or license:xxxxxxx or tcp://user:password@ip:port')
@@ -51,8 +51,6 @@ from .entry import cli
 @click.option('--config', 'config_path', type=click.STRING, help="config file path")
 # -- Mod Configuration
 @click.option('-mc', '--mod-config', 'mod_configs', nargs=2, multiple=True, type=click.STRING, help="mod extra config")
-# for compatible
-@click.option('--resume', 'base__resume_mode', is_flag=True, help="[DEPRECATED] --resume is deprecated")
 def run(**kwargs):
     config_path = kwargs.get('config_path', None)
     if config_path is not None:
