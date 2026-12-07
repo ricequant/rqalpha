@@ -46,7 +46,7 @@ cli_prefix = "mod__sys_risk__"
 cli.commands["run"].params.append(
     click.Option(
         ("--cash-validation/--no-cash-validation", cli_prefix + "validate_cash"),
-        is_flag=True, default=True,
+        is_flag=True, default=None,
         help="[sys_risk] enable cash validation"
     )
 )
