@@ -72,7 +72,7 @@ cli.commands['run'].params.append(
             '--cash-return-by-stock-delisted/--no-cash-return-by-stock-delisted',
             cli_prefix + 'cash_return_by_stock_delisted'
         ),
-        default=True,
+        default=None,
         help="[sys_accounts] return cash when stock delisted"
     )
 )
@@ -81,7 +81,7 @@ cli.commands['run'].params.append(
 cli.commands['run'].params.append(
     click.Option(
         ("--no-short-stock/--short-stock", cli_prefix + "validate_stock_position"),
-        is_flag=True, default=True,
+        is_flag=True, default=None,
         help="[sys_accounts] enable stock shorting"
     )
 )
