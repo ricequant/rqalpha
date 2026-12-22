@@ -15,7 +15,7 @@ sphinx-autodoc-typehints
 astroid ==2.2.5
 nbconvert <6.0.0
 jinja2 ==2.11.3
-docutils ==0.16
+docutils ==0.23.1
 pygments==2.7.4
 alabaster==0.7.12
 scipy
