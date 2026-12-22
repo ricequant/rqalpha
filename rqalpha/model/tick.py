@@ -19,6 +19,7 @@ import datetime
 
 import numpy as np
 
+from rqalpha.const import INSTRUMENT_TYPE
 from rqalpha.utils.datetime_func import convert_int_to_datetime, convert_ms_int_to_datetime
 
 
@@ -31,6 +32,15 @@ class TickObject(object):
         """
         self._instrument = instrument
         self._tick_dict = tick_dict
+
+    def _as_open_auction(self) -> "TickObject":
+        # A daily bar only establishes the opening price, not auction liquidity.
+        data = self._tick_dict.copy()
+        data["high"] = data["low"] = data["last"] = self.open
+        data["volume"] = data["total_turnover"] = np.nan
+        if self._instrument.type in (INSTRUMENT_TYPE.FUTURE, INSTRUMENT_TYPE.OPTION):
+            data["open_interest"] = np.nan
+        return TickObject(self._instrument, data)
 
     @property
     def order_book_id(self):

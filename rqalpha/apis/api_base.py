@@ -857,6 +857,8 @@ def current_snapshot(id_or_symbol: Union[str, Instrument]) -> Optional[TickObjec
     """
     获得当前市场快照数据。只能在日内交易阶段调用，获取当日调用时点的市场快照数据。
     市场快照数据记录了每日从开盘到当前的数据信息，可以理解为一个动态的day bar数据。
+    日线回测的开盘集合竞价阶段，快照的 high、low、last 均为开盘价。日线无法提供集合竞价成交量、成交额及
+    当时的持仓量，因此 volume、total_turnover 以及期货和期权的 open_interest 为 NaN。
     在目前分钟回测中，快照数据为当日所有分钟线累积而成，一般情况下，最后一个分钟线获取到的快照数据应当与当日的日线行情保持一致。
     需要注意，在实盘模拟中，该函数返回的是调用当时的市场快照情况，所以在同一个handle_bar中不同时点调用可能返回的数据不同。
     如果当日截止到调用时候对应股票没有任何成交，那么snapshot中的close, high, low, last几个价格水平都将以0表示。
@@ -886,6 +888,9 @@ def current_snapshot(id_or_symbol: Union[str, Instrument]) -> Optional[TickObjec
         if ExecutionContext.phase() == EXECUTION_PHASE.BEFORE_TRADING:
             dt = env.data_proxy.get_previous_trading_date(env.trading_dt.date())
             return env.data_proxy.current_snapshot(order_book_id, "1d", dt)
+        elif ExecutionContext.phase() == EXECUTION_PHASE.OPEN_AUCTION and frequency == "1d":
+            snapshot = env.data_proxy.current_snapshot(order_book_id, frequency, dt)
+            return snapshot._as_open_auction() if snapshot is not None else None
         elif ExecutionContext.phase() == EXECUTION_PHASE.AFTER_TRADING:
             return env.data_proxy.current_snapshot(order_book_id, "1d", dt)
 
