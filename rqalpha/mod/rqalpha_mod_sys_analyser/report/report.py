@@ -37,8 +37,8 @@ from rqalpha.mod.rqalpha_mod_sys_analyser.report.excel_template import generate_
 from rqalpha.mod.rqalpha_mod_sys_analyser.utils import all_trades_are_equities
 
 
-def _returns(unit_net_value: Series):
-    return (unit_net_value / unit_net_value.shift(1).fillna(1)).fillna(0) - 1
+def _returns(unit_net_value: Series, initial_nav: float = 1.0):
+    return (unit_net_value / unit_net_value.shift(1).fillna(initial_nav)).fillna(0) - 1
 
 
 def _calc_trade_values(trades: DataFrame) -> Series:
@@ -56,22 +56,29 @@ def _yearly_indicators(
 ):
     data = defaultdict(list)
     can_calc_turnover = all_trades_are_equities(trades)
+    previous_p_nav = previous_b_nav = 1.0
 
     for year, p_year_returns in p_returns.groupby(p_returns.index.year):  # noqa
         year_slice = p_returns.index.year == year  # noqa
         if b_nav is not None:
-            # 周胜率
             b_year_returns = b_returns[year_slice]
-            weekly_p_returns = _returns(p_nav[year_slice].resample("W").last().dropna())
-            weekly_b_returns = _returns(b_nav[year_slice].resample("W").last().dropna())
+            p_year_nav = p_nav[year_slice]
+            b_year_nav = b_nav[year_slice]
+
+            # 首周和首月从上一年末净值起算，避免计入往年的收益。
+            # 周胜率
+            weekly_p_returns = _returns(p_year_nav.resample("W").last().dropna(), previous_p_nav)
+            weekly_b_returns = _returns(b_year_nav.resample("W").last().dropna(), previous_b_nav)
             weekly_risk = Risk(weekly_p_returns, weekly_b_returns, risk_free_rates[year], period=WEEKLY)
             weekly_excess_win_rate = weekly_risk.excess_win_rate
 
             # 月胜率
-            monthly_p_returns = _returns(resample_monthly(p_nav[year_slice]).last().dropna())
-            monthly_b_returns = _returns(resample_monthly(b_nav[year_slice]).last().dropna())
+            monthly_p_returns = _returns(resample_monthly(p_year_nav).last().dropna(), previous_p_nav)
+            monthly_b_returns = _returns(resample_monthly(b_year_nav).last().dropna(), previous_b_nav)
             monthly_risk = Risk(monthly_p_returns, monthly_b_returns, risk_free_rates[year], period=MONTHLY)
             monthly_excess_win_rate = monthly_risk.excess_win_rate
+            previous_p_nav = p_year_nav.iloc[-1]
+            previous_b_nav = b_year_nav.iloc[-1]
         else:
             weekly_excess_win_rate = numpy.nan
             monthly_excess_win_rate = numpy.nan
