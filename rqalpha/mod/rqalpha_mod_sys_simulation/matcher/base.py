@@ -54,6 +54,10 @@ class BaseMatcher(AbstractMatcher):
         self._slippage_decider = SlippageDecider(mod_config.slippage_model, mod_config.slippage)
         self._price_limit = mod_config.price_limit
         self._partial_fill_on_insufficient_cash: bool = partial_fill_on_insufficient_cash
+        sys_risk_config = getattr(getattr(env.config, "mod", None), "sys_risk", None)
+        self._validate_cash: bool = True if sys_risk_config is None else bool(
+            getattr(sys_risk_config, "enabled", True) and getattr(sys_risk_config, "validate_cash", True)
+        )
         self._turnover = defaultdict(int)
         self._volume_percent = mod_config.volume_percent
         self._inactive_limit = mod_config.inactive_limit
@@ -100,9 +104,11 @@ class BaseMatcher(AbstractMatcher):
     def _resolve_open_fill(self, account: Account, order: Order, instrument: Instrument, price: float, fill: int) -> int:
         """
         根据执行价和可用资金（含本订单冻结资金）确定开仓订单的实际成交量。
-        - 未启用部分成交时，重新校验剩余订单的实际资金占用；不足则拒单或取消。
+        - 未启用部分成交时，若开启验资风控则重新校验剩余订单的实际资金占用，不足则拒单或取消；未开启验资风控则直接放行。
         - 启用部分成交时，先按资金占用估算数量，再按下单步长扣减至费用也足够的数量。
         """
+        if not self._partial_fill_on_insufficient_cash and not self._validate_cash:
+            return fill
 
         def _calc_required_cash(quantity: int) -> float:
             transaction_cost: TransactionCost = self._env.calc_transaction_cost(

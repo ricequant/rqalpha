@@ -591,3 +591,33 @@ def test_signal_matcher_rejects_order_at_price_limit(fake_env):
 
     assert trade_events(fake_env) == []
     assert order.status == ORDER_STATUS.REJECTED
+
+
+@pytest.mark.parametrize("matcher_cls", [DefaultBarMatcher, SignalMatcher])
+@pytest.mark.parametrize(
+    "sys_risk_config, expected_status, expected_filled",
+    [
+        (SimpleNamespace(enabled=True, validate_cash=False), ORDER_STATUS.FILLED, 100),
+        (SimpleNamespace(enabled=False), ORDER_STATUS.FILLED, 100),
+        (SimpleNamespace(enabled=True, validate_cash=True), ORDER_STATUS.REJECTED, 0),
+    ],
+)
+def test_matcher_respects_sys_risk_validate_cash(
+    fake_env,
+    matcher_cls,
+    sys_risk_config,
+    expected_status,
+    expected_filled,
+):
+    fake_env.config.mod = SimpleNamespace(sys_risk=sys_risk_config)
+    matcher = matcher_cls(fake_env, make_mod_config(MATCHING_TYPE.CURRENT_BAR_CLOSE))
+    account = FakeAccount()
+    account.cash = 500
+    order = make_order(100)
+
+    matcher.match(account, order, open_auction=False)
+
+    assert order.status == expected_status
+    assert order.filled_quantity == expected_filled
+    trades = trade_events(fake_env)
+    assert len(trades) == (1 if expected_filled else 0)
