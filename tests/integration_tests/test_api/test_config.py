@@ -19,6 +19,7 @@ from datetime import date
 from copy import deepcopy
 from math import isclose
 
+import pytest
 from pandas import read_excel
 
 from rqalpha.environment import Environment
@@ -185,5 +186,42 @@ def test_partial_fill_on_insufficient_cash_with_signal():
             buy_open(context.f1, 2)
             assert get_position(context.s1).quantity == 9300
             assert get_position(context.f1).quantity == 3
+
+    run_func(config=config, init=init, handle_bar=handle_bar)
+
+
+@pytest.mark.parametrize("signal", [False, True])
+def test_disable_validate_cash(signal):
+    config = _config({
+        "base": {
+            "accounts": {
+                "stock": 100000,
+            },
+        },
+        "mod": {
+            "sys_risk": {
+                "validate_cash": False,
+            },
+            "sys_simulation": {
+                "signal": signal,
+            },
+        },
+    })
+
+    def init(context):
+        context.s1 = "000001.XSHE"
+        context.counter = 0
+
+    def handle_bar(context, bar_dict):
+        context.counter += 1
+        if context.counter == 1:
+            order = order_shares(context.s1, 5000)
+            assert order.status == ORDER_STATUS.FILLED
+            assert get_position(context.s1).quantity == 5000
+        elif context.counter == 2:
+            order = order_shares(context.s1, 5000)
+            assert order.status == ORDER_STATUS.FILLED
+            assert get_position(context.s1).quantity == 10000
+            assert context.portfolio.accounts["STOCK"].cash < 0
 
     run_func(config=config, init=init, handle_bar=handle_bar)
