@@ -293,7 +293,7 @@ RQAlpha 在运行策略时候会在当前目录下寻找 `config.yml` 或者  `c
 策略内配置参数信息
 ------------------------------------------------------
 
-RQAlpha 提供了策略内配置参数信息的功能，您可以方便的在策略文件中配置参数，我们以 `test_f_buy_and_hold 文件 <https://github.com/ricequant/rqalpha/blob/master/tests/test_f_buy_and_hold.py>`_ 为例来介绍此种策略运行方式。
+您可以直接在策略文件中配置参数。下面以期货买入持有策略为例，介绍这种运行方式。
 
 .. code-block:: python
 
