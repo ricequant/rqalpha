@@ -278,18 +278,22 @@ class BaseDataSource(AbstractDataSource):
         except KeyError:
             return None
         factors = ex_factor_store.get_factors(instrument.order_book_id)
-        if factors is None:
+        if factors is None or len(factors) == 0:
             return None
-        # 考虑代码复用的情况，需要过滤掉不在上市日期范围内到数据
+        listed_date = convert_dt_to_int(instrument.listed_date)
+        de_listed_date = convert_dt_to_int(instrument.de_listed_date)
+        # 考虑代码复用的情况，需要过滤掉不在上市日期范围内的数据；
+        # 初始锚点沿用上市日当日生效的累计复权因子，避免丢弃成立后上市前的份额折算等记录
+        pre_listing = factors[factors["start_date"] <= listed_date]
+        initial_factor = pre_listing["ex_cum_factor"][-1] if len(pre_listing) > 0 else 1.0
         factors = factors[
-            (factors["start_date"] >= convert_dt_to_int(instrument.listed_date)) &
-            (factors["start_date"] <= convert_dt_to_int(instrument.de_listed_date))
+            (factors["start_date"] >= listed_date) &
+            (factors["start_date"] <= de_listed_date)
         ]
         if len(factors) == 0:
             return None
         if factors["start_date"][0] != 0:
-            # kind of dirty，强行设置初始值为 1
-            factors = np.concatenate([np.array([(0, 1.0)], dtype=factors.dtype), factors])
+            factors = np.concatenate([np.array([(0, initial_factor)], dtype=factors.dtype), factors])
         return factors
 
     def _update_weekly_trading_date_index(self, idx):
