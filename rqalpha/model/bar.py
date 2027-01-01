@@ -57,6 +57,8 @@ class PartialBarObject(metaclass=PropertyReprMeta):
         dt = self._data["datetime"]
         if isinstance(dt, datetime):
             return dt
+        if dt is None or np.isnan(dt):
+            return datetime.min
         return convert_int_to_datetime(dt)
 
     @cached_property
@@ -149,7 +151,14 @@ class PartialBarObject(metaclass=PropertyReprMeta):
 
     @cached_property
     def isnan(self):
-        return np.isnan(self._data['close'])
+        if isinstance(self._data, dict):
+            price = self._data.get("last")
+            if price is None:
+                price = self._data.get("open", np.nan)
+        else:
+            names = self._data.dtype.names or ()
+            price = self._data["last"] if "last" in names else self._data["open"]
+        return np.isnan(price)
 
 
 class BarObject(PartialBarObject):
