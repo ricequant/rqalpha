@@ -703,7 +703,7 @@ class AnalyserMod(AbstractMod):
             })
 
         # 压力测试期
-        pressure_test_result = self._pressure_test(result_dict.get("portfolio"), result_dict.get("benchmark_portdolio"))
+        pressure_test_result = self._pressure_test(result_dict.get("portfolio"), result_dict.get("benchmark_portfolio"))
         if pressure_test_result is not None:
             result_dict["pressure_test"] = pressure_test_result
 
