@@ -28,11 +28,76 @@ FIELDS_REQUIRE_ADJUSTMENT = set(list(PRICE_FIELDS) + ['volume'])
 
 def _factor_for_date(dates, factors, d):
     pos = bisect_right(dates, d)
-    return factors[pos-1]
+    return factors[pos - 1]
+
+
+def _resolve_target_fields(dtype_names, fields):
+    if fields is None:
+        price_fields = [f for f in dtype_names if f in PRICE_FIELDS]
+        has_volume = 'volume' in dtype_names
+        return price_fields, has_volume
+
+    if isinstance(fields, str):
+        if fields in PRICE_FIELDS:
+            return ([fields] if fields in dtype_names else []), False
+        if fields == 'volume':
+            return [], ('volume' in dtype_names)
+        return [], False
+
+    seen = set()
+    price_fields = []
+    has_volume = False
+    for f in fields:
+        if f in seen:
+            continue
+        seen.add(f)
+        if f in PRICE_FIELDS:
+            if f in dtype_names:
+                price_fields.append(f)
+        elif f == 'volume':
+            if 'volume' in dtype_names:
+                has_volume = True
+    return price_fields, has_volume
+
+
+def _compute_factors(dt_arr, dates, scaled_cum, pos_start, pos_end):
+    n = len(dt_arr)
+    if n <= 1:
+        return scaled_cum[pos_start]
+
+    if not np.any(dt_arr[:-1] > dt_arr[1:]):
+        if pos_start == pos_end:
+            return scaled_cum[pos_start]
+
+        k = pos_end - pos_start
+        if k < n:
+            if k == 1:
+                split = int(np.searchsorted(dt_arr, dates[pos_end], side='left'))
+                factors = np.empty(n, dtype=scaled_cum.dtype)
+                factors[:split] = scaled_cum[pos_start]
+                factors[split:] = scaled_cum[pos_end]
+                return factors
+
+            splits = np.searchsorted(dt_arr, dates[pos_start + 1:pos_end + 1], side='left')
+            counts = np.empty(k + 1, dtype=np.intp)
+            counts[0] = splits[0]
+            counts[1:-1] = np.diff(splits)
+            counts[-1] = n - splits[-1]
+            return np.repeat(scaled_cum[pos_start:pos_end + 1], counts)
+
+    return scaled_cum.take(dates.searchsorted(dt_arr, side='right') - 1)
 
 
 def adjust_bars(bars, ex_factors, fields, adjust_type, adjust_orig):
     if ex_factors is None or len(bars) == 0:
+        return bars
+
+    dtype_names = bars.dtype.names
+    if dtype_names is None:
+        return bars
+
+    price_fields, has_volume = _resolve_target_fields(dtype_names, fields)
+    if not price_fields and not has_volume:
         return bars
 
     dates = ex_factors['start_date']
@@ -44,31 +109,30 @@ def adjust_bars(bars, ex_factors, fields, adjust_type, adjust_orig):
     else:
         base_adjust_rate = 1.0
 
-    start_date = bars['datetime'][0]
-    end_date = bars['datetime'][-1]
+    dt_arr = bars['datetime']
+    start_date = dt_arr[0]
+    end_date = dt_arr[-1]
 
-    if (_factor_for_date(dates, ex_cum_factors, start_date) == base_adjust_rate and
-            _factor_for_date(dates, ex_cum_factors, end_date) == base_adjust_rate):
+    pos_start = bisect_right(dates, start_date) - 1
+    pos_end = bisect_right(dates, end_date) - 1
+
+    if (ex_cum_factors[pos_start] == base_adjust_rate and
+            ex_cum_factors[pos_end] == base_adjust_rate):
         return bars
 
-    factors = ex_cum_factors.take(dates.searchsorted(bars['datetime'], side='right') - 1)
+    out = bars.copy()
+    scaled_cum = ex_cum_factors if base_adjust_rate == 1.0 else ex_cum_factors / base_adjust_rate
+    factors = _compute_factors(out['datetime'], dates, scaled_cum, pos_start, pos_end)
 
     # 复权
-    bars = np.copy(bars)
-    factors /= base_adjust_rate
-    if isinstance(fields, str):
-        if fields in PRICE_FIELDS:
-            bars[fields] *= factors
-            return bars
-        elif fields == 'volume':
-            bars[fields] *= (1 / factors)
-            return bars
-        # should not got here
-        return bars
-
-    for f in bars.dtype.names:
-        if f in PRICE_FIELDS:
-            bars[f] *= factors
-        elif f == 'volume':
-            bars[f] *= (1 / factors)
-    return bars
+    if isinstance(factors, np.ndarray):
+        for f in price_fields:
+            out[f] *= factors
+        if has_volume:
+            out['volume'] *= (1.0 / factors)
+    else:
+        for f in price_fields:
+            out[f] *= factors
+        if has_volume:
+            out['volume'] *= (1.0 / factors)
+    return out
