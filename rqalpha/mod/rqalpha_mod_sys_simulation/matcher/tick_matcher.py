@@ -1,5 +1,5 @@
 import datetime
-from typing import Dict
+from typing import Any, Dict, Optional, Sequence
 
 from rqalpha.const import MATCHING_TYPE, ORDER_TYPE, POSITION_EFFECT, SIDE
 from rqalpha.environment import Environment
@@ -10,6 +10,7 @@ from rqalpha.model.tick import TickObject
 from rqalpha.model.instrument import Instrument
 from rqalpha.portfolio.account import Account
 from rqalpha.utils import is_valid_price
+from rqalpha.utils.price_limits import reaches_limit
 from rqalpha.mod.utils import round_order_quantity
 from rqalpha.utils.i18n import gettext as _
 from .base import BaseMatcher, OrderRejected, OrderCancelled, OrderNotMatchable
@@ -190,6 +191,45 @@ class DefaultTickMatcher(BaseMatcher):
         self._turnover.clear()
 
 
+class _OrderBookSide(object):
+    """零原地篡改的盘口档位视图，按 O(depth) 推进档位并独立记录当前档剩余挂单量。"""
+    __slots__ = ("prices", "volumes", "level_idx", "length", "remaining")
+
+    def __init__(self, prices: Sequence[Any], volumes: Sequence[Any]):
+        self.prices = prices
+        self.volumes = volumes
+        self.level_idx = 0
+        self.length = min(len(prices), len(volumes))
+        self.remaining: Any = None
+
+    def ensure_level(self) -> bool:
+        remaining = self.remaining
+        idx = self.level_idx
+        length = self.length
+        if idx >= length:
+            return False
+        volumes = self.volumes
+        if remaining is None:
+            while idx < length and volumes[idx] == 0:
+                idx += 1
+            self.level_idx = idx
+            if idx < length:
+                self.remaining = volumes[idx]
+                return True
+            self.remaining = 0
+            return False
+        if remaining == 0:
+            idx += 1
+            while idx < length and volumes[idx] == 0:
+                idx += 1
+            self.level_idx = idx
+            if idx < length:
+                self.remaining = volumes[idx]
+                return True
+            return False
+        return True
+
+
 class CounterPartyOfferMatcher(DefaultTickMatcher):
     """限价撮合：
     订单买价>卖x价
@@ -201,26 +241,38 @@ class CounterPartyOfferMatcher(DefaultTickMatcher):
     """
     def __init__(self, env, mod_config, partial_fill_on_insufficient_cash: bool = False):
         super(CounterPartyOfferMatcher, self).__init__(env, mod_config, partial_fill_on_insufficient_cash)
-        self._a_volume = {}
-        self._b_volume = {}
-        self._a_price = {}
-        self._b_price = {}
+        self._ask_book: Dict[str, _OrderBookSide] = {}
+        self._bid_book: Dict[str, _OrderBookSide] = {}
         self._env.event_bus.prepend_listener(EVENT.TICK, self._pre_tick)
 
-    def _get_deal_price(self, order: Order, instrument: Instrument, open_auction: bool) -> float:
-        self._pop_volume_and_price(order)
+    def _on_before_trading(self, event):
+        super(CounterPartyOfferMatcher, self)._on_before_trading(event)
+        self._ask_book.clear()
+        self._bid_book.clear()
 
+    def _get_order_book(self, order_book_id: str, side: SIDE) -> Optional[_OrderBookSide]:
+        if side == SIDE.BUY:
+            return self._ask_book.get(order_book_id)
+        return self._bid_book.get(order_book_id)
+
+    def _get_deal_price(self, order: Order, instrument: Instrument, open_auction: bool) -> float:
         order_book_id = order.order_book_id
+        book = self._get_order_book(order_book_id, order.side)
         if open_auction:
-            deal_price = self._cur_tick[order_book_id].last
+            if book is not None:
+                book.ensure_level()
+            cur_tick = self._cur_tick.get(order_book_id)
+            if cur_tick is None:
+                raise OrderNotMatchable(_("Current counterparty offer is unavailable."))
+            deal_price = cur_tick.last
         elif order.side == SIDE.BUY:
-            if len(self._a_volume[order_book_id]) == 0:
+            if book is None or not book.ensure_level():
                 raise OrderNotMatchable(_("Current counterparty offer is unavailable."))
-            deal_price = self._a_price[order_book_id][0]
+            deal_price = book.prices[book.level_idx]
         else:
-            if len(self._b_volume[order_book_id]) == 0:
+            if book is None or not book.ensure_level():
                 raise OrderNotMatchable(_("Current counterparty offer is unavailable."))
-            deal_price = self._b_price[order_book_id][0]
+            deal_price = book.prices[book.level_idx]
 
         if is_valid_price(deal_price):
             return deal_price
@@ -228,15 +280,10 @@ class CounterPartyOfferMatcher(DefaultTickMatcher):
 
     def _get_liquidity_limited_fill(self, order: Order, instrument: Instrument, open_auction: bool = False) -> int:
         order_book_id = order.order_book_id
-
-        if order.side == SIDE.BUY:
-            if len(self._a_volume[order_book_id]) == 0:
-                raise OrderNotMatchable(_("Current counterparty offer is unavailable."))
-            amount = self._a_volume[order_book_id][0]
-        else:
-            if len(self._b_volume[order_book_id]) == 0:
-                raise OrderNotMatchable(_("Current counterparty offer is unavailable."))
-            amount = self._b_volume[order_book_id][0]
+        book = self._get_order_book(order_book_id, order.side)
+        if book is None or book.level_idx >= book.length or book.remaining is None:
+            raise OrderNotMatchable(_("Current counterparty offer is unavailable."))
+        amount = book.remaining
         if amount != amount or amount <= 0:
             raise OrderNotMatchable(_("Current counterparty offer has no liquidity."))
 
@@ -263,11 +310,10 @@ class CounterPartyOfferMatcher(DefaultTickMatcher):
     def _publish_trade(self, account: Account, order: Order, price: float, amount: int, open_auction: bool, close_today_amount: int):
         super()._publish_trade(account, order, price, amount, open_auction, close_today_amount)
         if not open_auction:
-            # 常规交易时间逐档
-            if order.side == SIDE.BUY:
-                self._a_volume[order.order_book_id][0] -= amount
-            else:
-                self._b_volume[order.order_book_id][0] -= amount
+            # 常规交易时间逐档扣减独立档位视图余量，不篡改原始 TickObject
+            book = self._get_order_book(order.order_book_id, order.side)
+            if book is not None and book.remaining is not None:
+                book.remaining -= amount
 
     def _handle_unfilled_order(self, account: Account, order: Order, open_auction: bool):
         if order.type == ORDER_TYPE.MARKET:
@@ -275,25 +321,123 @@ class CounterPartyOfferMatcher(DefaultTickMatcher):
                 order_book_id=order.order_book_id, filled_volume=order.filled_quantity
             )
             raise OrderCancelled(reason)
-        self.match(account, order, open_auction)
 
-    def _pop_volume_and_price(self, order):
+    def match(self, account, order, open_auction):
+        if not (order.position_effect in self.SUPPORT_POSITION_EFFECTS and order.side in self.SUPPORT_SIDES):
+            raise NotImplementedError
+
         order_book_id = order.order_book_id
-        if order.side == SIDE.BUY:
-            volumes = self._a_volume.get(order_book_id, [])
-            prices = self._a_price.get(order_book_id, [])
-        else:
-            volumes = self._b_volume.get(order_book_id, [])
-            prices = self._b_price.get(order_book_id, [])
+        side = order.side
+        is_buy = side == SIDE.BUY
+        instrument = self._env.data_proxy.get_active_instrument(order_book_id, self._env.trading_dt)
+        tick_size = self._env.data_proxy.get_tick_size(order_book_id)
+        price_board = self._env.price_board
+        open_auction = self._during_call_auction(instrument, open_auction)
 
-        while volumes and volumes[0] == 0:
-            volumes.pop(0)
-            prices.pop(0)
+        book = self._ask_book.get(order_book_id) if is_buy else self._bid_book.get(order_book_id)
+        if book is None:
+            return
+
+        is_limit = order.type == ORDER_TYPE.LIMIT
+        limit_price = order.price if is_limit else 0
+        price_limit = self._price_limit
+        is_open = order.position_effect == POSITION_EFFECT.OPEN
+
+        try:
+            while not order.is_final():
+                if not book.ensure_level():
+                    raise OrderNotMatchable(_("Current counterparty offer is unavailable."))
+
+                if open_auction:
+                    cur_tick = self._cur_tick.get(order_book_id)
+                    if cur_tick is None:
+                        raise OrderNotMatchable(_("Current counterparty offer is unavailable."))
+                    deal_price = cur_tick.last
+                else:
+                    deal_price = book.prices[book.level_idx]
+
+                if not is_valid_price(deal_price):
+                    raise OrderNotMatchable(_("Current counterparty offer has no valid price."))
+
+                # 2. 校验限价条件和涨跌停规则
+                if is_limit:
+                    if (is_buy and limit_price < deal_price) or (not is_buy and limit_price > deal_price):
+                        raise OrderNotMatchable(_("The limit order price does not cross the current market price."))
+                    if price_limit and reaches_limit(order_book_id, deal_price, side, price_board, tick_size):
+                        raise OrderNotMatchable(_("The price reaches the limit-up or limit-down threshold."))
+                else:
+                    if price_limit and reaches_limit(order_book_id, deal_price, side, price_board, tick_size):
+                        reason = _("Order Rejected: current {frequency} [{order_book_id}] reach the {limit_up_or_down} price.").format(
+                            frequency="tick" if self._env.config.base.frequency == "tick" else "bar",
+                            order_book_id=order_book_id,
+                            limit_up_or_down="limit_up" if is_buy else "limit_down"
+                        )
+                        raise OrderRejected(reason)
+
+                # 3. 获取在当前流动性下订单的最大可成交量
+                amount: Any = book.remaining
+                if amount != amount or amount <= 0:
+                    raise OrderNotMatchable(_("Current counterparty offer has no liquidity."))
+
+                unfilled = order.unfilled_quantity
+                if open_auction or self._volume_limit:
+                    volume_limit = self._get_tick_volume_limit(order, instrument)
+                    if volume_limit <= 0:
+                        if not is_limit:
+                            reason = _("Order Cancelled: market order {order_book_id} volume {order_volume} due to volume limit").format(
+                                order_book_id=order_book_id, order_volume=order.quantity
+                            )
+                            raise OrderCancelled(reason)
+                        raise OrderNotMatchable(_("Current counterparty offer liquidity is 0."))
+
+                    if self._volume_limit:
+                        if open_auction:
+                            fill = min(unfilled, volume_limit)
+                        else:
+                            fill = min(unfilled, amount, volume_limit)
+                    else:
+                        fill = min(unfilled, amount)
+                else:
+                    fill = min(unfilled, amount)
+
+                price = self._get_execution_price(order, deal_price, open_auction)
+                cash_cancel_reason = None
+                # 4. 对开仓订单，依据可用资金确定实际成交量
+                if is_open:
+                    open_fill = self._resolve_open_fill(account=account, order=order, instrument=instrument, price=price, fill=fill)
+                    if open_fill < fill:
+                        cash_cancel_reason = _("Order Cancelled: not enough money to fill {order_book_id}, fill {filled_volume} actually").format(
+                            order_book_id=order_book_id, filled_volume=order.filled_quantity + open_fill
+                        )
+                    fill = open_fill
+
+                # 5. 计算平今数量
+                ct_amount = account.calc_close_today_amount(order_book_id, fill, order.position_direction, order.position_effect)
+                # 6. 生成 Trade 并发布成交事件
+                prev_filled = order.filled_quantity
+                self._publish_trade(account, order, price, fill, open_auction, ct_amount)
+                # 7. 处理未完全成交的剩余订单
+                if cash_cancel_reason is not None:
+                    raise OrderCancelled(cash_cancel_reason)
+                if order.unfilled_quantity != 0:
+                    if not is_limit:
+                        reason = _("Order Cancelled: market order {order_book_id} fill {filled_volume} actually").format(
+                            order_book_id=order_book_id, filled_volume=order.filled_quantity
+                        )
+                        raise OrderCancelled(reason)
+                    if order.filled_quantity == prev_filled:
+                        break
+                else:
+                    break
+        except OrderRejected as e:
+            order.mark_rejected(str(e))
+        except OrderCancelled as e:
+            order.mark_cancelled(str(e))
+        except OrderNotMatchable:
+            return
 
     def _pre_tick(self, event):
-        order_book_id = event.tick.order_book_id
-        self._a_volume[order_book_id] = event.tick.ask_vols
-        self._b_volume[order_book_id] = event.tick.bid_vols
-
-        self._a_price[order_book_id] = event.tick.asks
-        self._b_price[order_book_id] = event.tick.bids
+        tick = event.tick
+        order_book_id = tick.order_book_id
+        self._ask_book[order_book_id] = _OrderBookSide(tick.asks, tick.ask_vols)
+        self._bid_book[order_book_id] = _OrderBookSide(tick.bids, tick.bid_vols)
