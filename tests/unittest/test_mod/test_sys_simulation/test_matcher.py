@@ -1,3 +1,4 @@
+import math
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -591,3 +592,219 @@ def test_signal_matcher_rejects_order_at_price_limit(fake_env):
 
     assert trade_events(fake_env) == []
     assert order.status == ORDER_STATUS.REJECTED
+
+
+def test_counterparty_offer_does_not_mutate_shared_tick_and_tracks_remaining_liquidity(monkeypatch):
+    env = FakeEnv(frequency="tick")
+    monkeypatch.setattr(Environment, "_env", env)
+    matcher = CounterPartyOfferMatcher(env, make_mod_config(MATCHING_TYPE.COUNTERPARTY_OFFER))
+
+    asks = (10.0, 10.1, 10.2)  # immutable tuple verifies zero in-place mutation
+    ask_vols = (100, 200, 150)
+    bids = (9.9, 9.8, 9.7)
+    bid_vols = (100, 300, 200)
+    tick = SimpleNamespace(
+        order_book_id=ORDER_BOOK_ID,
+        datetime=env.calendar_dt,
+        volume=1000,
+        last=10.0,
+        asks=asks,
+        ask_vols=ask_vols,
+        bids=bids,
+        bid_vols=bid_vols,
+    )
+    matcher._pre_tick(Event(EVENT.TICK, tick=tick))
+    matcher.update(Event(EVENT.TICK, tick=tick))
+
+    # Order 1 sweeps level 0 (100 @ 10.0) and partially fills level 1 (150 @ 10.1)
+    buy1 = make_order(250, side=SIDE.BUY, style=LimitOrder(10.2))
+    matcher.match(FakeAccount(), buy1, open_auction=False)
+    assert buy1.status == ORDER_STATUS.FILLED
+    trades1 = trade_events(env)
+    assert [(t.trade.last_price, t.trade.last_quantity) for t in trades1] == [(10.0, 100), (10.1, 150)]
+    assert tick.asks == (10.0, 10.1, 10.2)
+    assert tick.ask_vols == (100, 200, 150)
+
+    # Order 2 consumes remaining 50 @ 10.1 and 100 @ 10.2
+    buy2 = make_order(150, side=SIDE.BUY, style=LimitOrder(10.2))
+    matcher.match(FakeAccount(), buy2, open_auction=False)
+    assert buy2.status == ORDER_STATUS.FILLED
+    trades2 = trade_events(env)[2:]
+    assert [(t.trade.last_price, t.trade.last_quantity) for t in trades2] == [(10.1, 50), (10.2, 100)]
+
+    # Order 3 consumes final 50 @ 10.2
+    buy3 = make_order(50, side=SIDE.BUY, style=LimitOrder(10.2))
+    matcher.match(FakeAccount(), buy3, open_auction=False)
+    assert buy3.status == ORDER_STATUS.FILLED
+    trades3 = trade_events(env)[4:]
+    assert [(t.trade.last_price, t.trade.last_quantity) for t in trades3] == [(10.2, 50)]
+
+    # Order 4 sees exhausted ask book and remains active
+    buy4 = make_order(100, side=SIDE.BUY, style=LimitOrder(11.0))
+    matcher.match(FakeAccount(), buy4, open_auction=False)
+    assert buy4.status == ORDER_STATUS.ACTIVE
+    assert buy4.filled_quantity == 0
+
+    # Sell order matches bid side without mutating tick.bids / tick.bid_vols
+    sell1 = make_order(250, side=SIDE.SELL, style=LimitOrder(9.8))
+    matcher.match(FakeAccount(), sell1, open_auction=False)
+    assert sell1.status == ORDER_STATUS.FILLED
+    trades_sell = trade_events(env)[5:]
+    assert [(t.trade.last_price, t.trade.last_quantity) for t in trades_sell] == [(9.9, 100), (9.8, 150)]
+    assert tick.bids == (9.9, 9.8, 9.7)
+    assert tick.bid_vols == (100, 300, 200)
+
+
+def test_counterparty_offer_market_order_and_volume_limit_semantics(monkeypatch):
+    env = FakeEnv(frequency="tick")
+    monkeypatch.setattr(Environment, "_env", env)
+    matcher = CounterPartyOfferMatcher(
+        env,
+        make_mod_config(MATCHING_TYPE.COUNTERPARTY_OFFER, volume_limit=True, volume_percent=0.5),
+    )
+    asks = [10.0, 10.1, 10.2]
+    ask_vols = [100, 200, 300]
+    tick = SimpleNamespace(
+        order_book_id=ORDER_BOOK_ID,
+        datetime=env.calendar_dt,
+        volume=600,  # 50% volume limit = 300 total across all fills on this tick
+        last=10.0,
+        asks=asks,
+        ask_vols=ask_vols,
+        bids=[9.9],
+        bid_vols=[100],
+    )
+    matcher._pre_tick(Event(EVENT.TICK, tick=tick))
+    matcher.update(Event(EVENT.TICK, tick=tick))
+
+    # Limit order capped at cumulative tick volume limit (300 = 100@10.0 + 200@10.1), remainder stays ACTIVE
+    limit_buy = make_order(500, side=SIDE.BUY, style=LimitOrder(10.2))
+    matcher.match(FakeAccount(), limit_buy, open_auction=False)
+    assert limit_buy.status == ORDER_STATUS.ACTIVE
+    assert limit_buy.filled_quantity == 300
+    assert [(t.trade.last_price, t.trade.last_quantity) for t in trade_events(env)] == [(10.0, 100), (10.1, 200)]
+
+    # Subsequent market order sees 0 remaining tick volume_limit -> CANCELLED
+    mkt = make_order(100, side=SIDE.BUY, style=MarketOrder())
+    matcher.match(FakeAccount(), mkt, open_auction=False)
+    assert mkt.status == ORDER_STATUS.CANCELLED
+    assert tick.asks == [10.0, 10.1, 10.2]
+    assert tick.ask_vols == [100, 200, 300]
+
+
+def test_counterparty_offer_market_order_cancels_remainder_at_first_level(monkeypatch):
+    env = FakeEnv(frequency="tick")
+    monkeypatch.setattr(Environment, "_env", env)
+    matcher = CounterPartyOfferMatcher(env, make_mod_config(MATCHING_TYPE.COUNTERPARTY_OFFER))
+    tick = SimpleNamespace(
+        order_book_id=ORDER_BOOK_ID,
+        datetime=env.calendar_dt,
+        volume=1000,
+        last=10.0,
+        asks=[10.0, 10.1],
+        ask_vols=[0, 100],  # leading zero skipped
+        bids=[9.9],
+        bid_vols=[100],
+    )
+    matcher._pre_tick(Event(EVENT.TICK, tick=tick))
+    matcher.update(Event(EVENT.TICK, tick=tick))
+
+    order = make_order(250, side=SIDE.BUY, style=MarketOrder())
+    matcher.match(FakeAccount(), order, open_auction=False)
+
+    assert order.status == ORDER_STATUS.CANCELLED
+    assert order.filled_quantity == 100
+    trades = trade_events(env)
+    assert [(t.trade.last_price, t.trade.last_quantity) for t in trades] == [(10.1, 100)]
+    assert tick.asks == [10.0, 10.1]
+    assert tick.ask_vols == [0, 100]
+
+
+def test_counterparty_offer_stops_at_nan_volume_and_invalid_price_levels(monkeypatch):
+    env = FakeEnv(frequency="tick")
+    monkeypatch.setattr(Environment, "_env", env)
+    matcher = CounterPartyOfferMatcher(env, make_mod_config(MATCHING_TYPE.COUNTERPARTY_OFFER))
+
+    # NaN volume at level 1 must stop matching (must not skip past NaN to level 2)
+    tick_nan = SimpleNamespace(
+        order_book_id=ORDER_BOOK_ID,
+        datetime=env.calendar_dt,
+        volume=1000,
+        last=10.0,
+        asks=[10.0, 10.1, 10.2],
+        ask_vols=[100, float("nan"), 200],
+        bids=[9.9],
+        bid_vols=[100],
+    )
+    matcher._pre_tick(Event(EVENT.TICK, tick=tick_nan))
+    matcher.update(Event(EVENT.TICK, tick=tick_nan))
+    order1 = make_order(250, side=SIDE.BUY, style=LimitOrder(10.5))
+    matcher.match(FakeAccount(), order1, open_auction=False)
+    assert order1.status == ORDER_STATUS.ACTIVE
+    assert order1.filled_quantity == 100
+    assert len(tick_nan.ask_vols) == 3
+    assert tick_nan.ask_vols[0] == 100
+    assert math.isnan(tick_nan.ask_vols[1])
+    assert tick_nan.ask_vols[2] == 200
+
+    # Invalid price (0.0) at level 1 must stop matching (must not skip to level 2)
+    tick_zero_price = SimpleNamespace(
+        order_book_id=ORDER_BOOK_ID,
+        datetime=env.calendar_dt,
+        volume=1000,
+        last=10.0,
+        asks=[10.0, 0.0, 10.2],
+        ask_vols=[100, 200, 300],
+        bids=[9.9],
+        bid_vols=[100],
+    )
+    matcher._pre_tick(Event(EVENT.TICK, tick=tick_zero_price))
+    matcher.update(Event(EVENT.TICK, tick=tick_zero_price))
+    order2 = make_order(250, side=SIDE.BUY, style=LimitOrder(10.5))
+    matcher.match(FakeAccount(), order2, open_auction=False)
+    assert order2.status == ORDER_STATUS.ACTIVE
+    assert order2.filled_quantity == 100
+    assert tick_zero_price.asks == [10.0, 0.0, 10.2]
+    assert tick_zero_price.ask_vols == [100, 200, 300]
+
+
+def test_counterparty_offer_sweeps_deep_order_book_without_recursion_error_or_mutation(monkeypatch):
+    env = FakeEnv(frequency="tick")
+    monkeypatch.setattr(Environment, "_env", env)
+    matcher = CounterPartyOfferMatcher(env, make_mod_config(MATCHING_TYPE.COUNTERPARTY_OFFER))
+
+    depth = 1000
+    asks = [round(10.0 + 0.01 * i, 2) for i in range(depth)]
+    ask_vols = [100] * depth
+    asks_snapshot = list(asks)
+    ask_vols_snapshot = list(ask_vols)
+    tick = SimpleNamespace(
+        order_book_id=ORDER_BOOK_ID,
+        datetime=env.calendar_dt,
+        volume=depth * 100,
+        last=10.0,
+        asks=asks,
+        ask_vols=ask_vols,
+        bids=[9.9],
+        bid_vols=[100],
+    )
+    matcher._pre_tick(Event(EVENT.TICK, tick=tick))
+    matcher.update(Event(EVENT.TICK, tick=tick))
+
+    # Sweep 600 levels (well beyond Python's 1000-frame recursion limit if implemented recursively)
+    order = make_order(60000, side=SIDE.BUY, style=LimitOrder(asks[700]))
+    matcher.match(FakeAccount(), order, open_auction=False)
+
+    assert order.status == ORDER_STATUS.FILLED
+    assert order.filled_quantity == 60000
+    trades = trade_events(env)
+    assert len(trades) == 600
+    assert trades[0].trade.last_price == 10.0
+    assert trades[-1].trade.last_price == asks[599]
+    assert tick.asks == asks_snapshot
+    assert tick.ask_vols == ask_vols_snapshot
+
+    # BEFORE_TRADING clears cached order-book views
+    env.event_bus.publish_event(Event(EVENT.BEFORE_TRADING))
+    assert matcher._ask_book == {}
+    assert matcher._bid_book == {}
